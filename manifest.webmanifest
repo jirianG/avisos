@@ -1,0 +1,8 @@
+{
+  "name": "Avisos",
+  "short_name": "Avisos",
+  "display": "standalone",
+  "background_color": "#f5f6f8",
+  "theme_color": "#1d54d8",
+  "icons": [{ "src": "icono.png", "sizes": "512x512", "type": "image/png" }]
+}
