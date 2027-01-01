@@ -11,7 +11,7 @@
   :root { color-scheme: light dark; --fondo: #f5f6f8; --tinta: #14181f; --suave: #56606d; --acento: #1d54d8; --sobre: #fff }
   @media (prefers-color-scheme: dark) { :root { --fondo: #101317; --tinta: #eef1f5; --suave: #a8b2bf; --acento: #9bb8ff; --sobre: #0b1530 } }
   body { margin: 0; min-height: 100vh; min-height: 100svh; display: grid; place-content: center; background: var(--fondo); color: var(--tinta); font: 1.125rem/1.5 system-ui, sans-serif }
-  main { box-sizing: border-box; max-width: 28rem; padding: 1.5rem }
+  main { box-sizing: border-box; width: min(100vw, 28rem); padding: 1.5rem }
   img { width: 4rem; height: 4rem }
   h1 { margin: 1rem 0 .5rem; font-size: 1.75rem; line-height: 1.2; text-wrap: balance }
   p { margin: 0 0 1.5rem; color: var(--suave); white-space: pre-line }
@@ -22,42 +22,84 @@
 <main>
   <img src="icono.png" alt="">
   <h1 id="titulo">Recibe avisos en este teléfono</h1>
-  <p id="texto" role="status">Toca el botón y elige «Permitir». No tienes que instalar nada.
-
-El teléfono debe estar en el mismo Wi-Fi que tu computadora.</p>
+  <p id="texto" role="status">Toca el botón y elige «Permitir». No tienes que instalar nada.</p>
   <button id="boton">Permitir avisos</button>
 </main>
 <script>
-  // El QR trae: dirección de la computadora en la red de casa / código de un solo uso / clave pública.
-  const [casa, codigo, clave] = location.hash.slice(1).split('/');
-  // Solo se entrega a una dirección de la red de casa: nadie puede usar esta página para recibir tus avisos.
-  const EN_CASA = /^(localhost|127\.0\.0\.1|10(\.\d{1,3}){3}|192\.168(\.\d{1,3}){2}|172\.(1[6-9]|2\d|3[01])(\.\d{1,3}){2}):\d{2,5}$/;
+  // El QR trae: buzón de un solo uso / llave que cifra lo que va al buzón / clave pública de la computadora que avisa.
+  const [buzon, llave, clave] = location.hash.slice(1).split('/');
   const [titulo, texto, boton] = ['titulo', 'texto', 'boton'].map(id => document.getElementById(id));
-  const decir = (que, detalle, conBoton) => { titulo.textContent = que; texto.textContent = detalle; boton.hidden = !conBoton; };
+  const decir = (que, detalle, pulsar, accion = permitir) => {
+    titulo.textContent = que; texto.textContent = detalle; boton.hidden = !pulsar;
+    if (pulsar) { boton.textContent = pulsar; boton.onclick = accion; }
+  };
   const bytes = b64 => Uint8Array.from(atob(b64.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
 
-  const iphone = /iPhone|iPad/.test(navigator.userAgent), instalada = navigator.standalone === true;
-  if (!EN_CASA.test(casa || '') || !codigo || !clave)
-    decir('Escanea el código', 'Abre esta página con el código QR que aparece en tu computadora.');
-  else if (iphone && !instalada)
-    decir('Un paso más en iPhone', '1. Toca Compartir.\n2. Elige «Añadir a pantalla de inicio».\n3. Abre «Avisos» desde ahí.');
-  else if (!('serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window))
-    decir('Este navegador no puede', 'Abre el código con Chrome, Edge, Firefox o Safari actualizado.');
+  // El buzón guarda lo que le dejan, pero solo la computadora que mostró el QR puede leerlo.
+  const dejar = async datos => {
+    const iv = crypto.getRandomValues(new Uint8Array(12)), con = await crypto.subtle.importKey('raw', bytes(llave), 'AES-GCM', false, ['encrypt']);
+    const cifrado = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, con, new TextEncoder().encode(JSON.stringify(datos)));
+    const { ok, status } = await fetch(`https://updates.push.services.mozilla.com/wpush/v1/${buzon}`, {
+      method: 'POST', body: new Blob([iv, cifrado]), headers: { TTL: '604800', 'Content-Encoding': 'aes128gcm' } });
+    if (!ok) throw Object.assign(new Error(`el buzón contestó ${status}`), { usado: status === 404 || status === 410 });
+  };
+  // Si algo falla, la computadora sabe en qué paso se quedó el teléfono.
+  const contar = (paso, mas) => dejar({ paso, ...mas }).catch(error => error);
 
-  boton.onclick = async () => {
+  const conectado = async () => Boolean(await (await navigator.serviceWorker?.getRegistration())?.pushManager?.getSubscription());
+  const sinCodigo = async (que, detalle) => await conectado()
+    ? decir('Este teléfono ya recibe avisos', 'No tienes que hacer nada más.') : decir(que, detalle);
+
+  let espera;
+  async function permitir() {
     boton.disabled = true;
+    const pista = setTimeout(() => {
+      texto.textContent = 'Elige «Permitir» en la pregunta del teléfono.\n\nSi no aparece, toca el icono junto a la dirección de la página y activa las notificaciones.';
+      contar('no contesta a la pregunta del permiso');
+    }, 6000);
     try {
-      if (await Notification.requestPermission() !== 'granted')
-        return decir('Los avisos están bloqueados', 'Toca el icono junto a la dirección, entra en Permisos, activa las notificaciones y vuelve a intentarlo.', true);
-      decir('Conectando…', 'Un momento.', true);
+      const permiso = await Notification.requestPermission();
+      clearTimeout(pista); contar(`permiso: ${permiso}`);
+      if (permiso === 'denied')
+        return decir('Los avisos están bloqueados', 'Toca el icono junto a la dirección, entra en Permisos, activa las notificaciones y vuelve a intentarlo.', 'Volver a intentar');
+      if (permiso !== 'granted') return decir('Falta tu permiso', 'Toca el botón y elige «Permitir».', 'Permitir avisos');
+      decir('Conectando…', 'Un momento.', 'Permitir avisos');
       await navigator.serviceWorker.register('sw.js');
       const { pushManager } = await navigator.serviceWorker.ready;
       await (await pushManager.getSubscription())?.unsubscribe();
-      const permiso = await pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: bytes(clave) });
-      location.href = `http://${casa}/${codigo}#${encodeURIComponent(JSON.stringify(permiso))}`;
+      const telefono = await pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: bytes(clave) });
+      await dejar({ telefono });
+      decir('Ahora tiene que sonar', 'Tu computadora va a mandar un aviso de prueba. Si está encendida, tarda menos de 5 minutos.');
+      espera = setTimeout(() => decir('Tu computadora no contesta', 'Enciéndela y conéctala a internet: el aviso de prueba llegará solo.'), 6 * 60_000);
     } catch (error) {
-      decir('No se pudo conectar', `Vuelve a intentarlo. Si se repite, manda este texto: ${error.name}: ${error.message}`, true);
-    } finally { boton.disabled = false; }
-  };
+      contar(`error: ${error.name}: ${error.message}`);
+      if (error.usado) decir('Este código ya se usó', 'Pide otro en tu computadora.');
+      else decir('No se pudo conectar', `Vuelve a intentarlo. Si se repite, manda este texto: ${error.name}: ${error.message}`, 'Volver a intentar');
+    } finally { clearTimeout(pista); boton.disabled = false; }
+  }
+
+  async function copiar() {
+    const bien = await navigator.clipboard?.writeText(location.href).then(() => true, () => false);
+    decir(bien ? 'Enlace copiado' : 'No se pudo copiar', 'Abre Chrome, Edge, Firefox o Safari actualizado, pega el enlace donde va la dirección y entra.');
+  }
+
+  navigator.serviceWorker?.addEventListener('message', ({ data }) => {
+    clearTimeout(espera);
+    contar('llegó el aviso');
+    decir('Listo: el aviso llegó', 'Si no lo oíste, sube el volumen de las notificaciones y quita «No molestar».\n\nYa puedes cerrar esta página.',
+      'Que suene otra vez', async () => (await navigator.serviceWorker.ready).active.postMessage(data));
+  });
+
+  if (![[buzon, 100, 300], [llave, 22, 22], [clave, 87, 87]].every(([dato = '', de, a]) => /^[\w-]+$/.test(dato) && dato.length >= de && dato.length <= a))
+    sinCodigo('Escanea el código', 'Abre esta página con el código QR que aparece en tu computadora.');
+  else {
+    const enIphone = 'standalone' in navigator && navigator.maxTouchPoints > 1, puede = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+    if (enIphone && !navigator.standalone)
+      decir('Un paso más en iPhone', '1. Toca Compartir.\n2. Elige «Añadir a pantalla de inicio».\n3. Abre «Avisos» desde ahí.');
+    else if (!puede) decir('Este navegador no puede', 'Copia el enlace y ábrelo en Chrome, Edge, Firefox o Safari actualizado.', 'Copiar el enlace', copiar);
+    else boton.onclick = permitir;
+    contar(`abrió la página; ${enIphone ? (navigator.standalone ? 'iPhone, desde inicio' : 'iPhone, falta añadirla a inicio') : puede ? 'puede recibir avisos' : 'este navegador no puede'}`,
+      { navegador: navigator.userAgent }).then(error => error?.usado && sinCodigo('Este código ya se usó', 'Pide otro en tu computadora.'));
+  }
 </script>
 </html>
